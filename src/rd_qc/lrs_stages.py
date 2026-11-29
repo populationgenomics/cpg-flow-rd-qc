@@ -1,6 +1,6 @@
 """
-Stages for the long-read rd_qc workflow: long-read CRAM QC, and the somalier pedigree check and flags report
-re-declared to run after it.
+Stages for the long-read rd_qc workflow: long-read CRAM QC, and long-read somalier pedigree check and flags report
+stages that run after it.
 
 Run with run_workflow_lrs, alongside a config override setting workflow.sequencing_technology = 'long-read' and the
 long-read input_cohorts. Short-read CRAM QC happens upstream, in align-genotype, so the short-read workflow
@@ -9,17 +9,21 @@ long-read input_cohorts. Short-read CRAM QC happens upstream, in align-genotype,
 
 from datetime import datetime
 
-from rd_qc.jobs import lrs_multiqc, lrs_samtools_stats, lrs_verifybamid
-from rd_qc.stages import (
-    GenerateMissingSomalierFingerprints,
-    GenerateSomalierFlagsReport,
-    SomalierPedigreeCheck,
-    SomalierSelfCheck,
+from rd_qc.jobs import lrs_multiqc, lrs_samtools_stats, lrs_verifybamid, relate, somalier_flags_report
+from rd_qc.stages import GenerateMissingSomalierFingerprints, SomalierSelfCheck
+from rd_qc.utils import (
+    build_ped_content,
+    convert_to_web_url,
+    current_sequencing_level,
+    flags_report_base_html_path,
+    get_project_sequencing_levels,
+    get_project_sgs_and_fingerprints,
+    pedigree_base_html_path,
 )
-from rd_qc.utils import convert_to_web_url
 
 from cpg_flow import stage, targets
-from cpg_utils import Path, to_path
+from cpg_utils import Path, config, to_path
+from cpg_utils.existence_checks import exists
 
 
 @stage.stage(analysis_type='qc', analysis_keys=['stats'])
@@ -129,20 +133,126 @@ class LongReadMultiQC(stage.DatasetStage):
         return self.make_outputs(dataset, data=outputs, jobs=jobs)
 
 
-# The pedigree check and flags report, re-declared for long-read runs. The logic is the short-read stages', reused
-# through `__wrapped__`: cpg-flow's @stage decorator returns a factory function, and keeps the class there.
-
-
 @stage.stage(required_stages=[GenerateMissingSomalierFingerprints, SomalierSelfCheck, LongReadMultiQC])
-class LongReadSomalierPedigreeCheck(SomalierPedigreeCheck.__wrapped__):  # type: ignore[name-defined,misc]
+class LongReadSomalierPedigreeCheck(stage.DatasetStage):
     """
-    SomalierPedigreeCheck, run after LongReadMultiQC.
+    Runs somalier relate on the dataset's long-read SGs using the expected pedigree, compiles the results alongside
+    the self-relatedness checks, and registers any flags in metamist. The long-read counterpart of
+    SomalierPedigreeCheck, calling the same jobs.
 
-    check_pedigree.py reads unresolved FREEMIX flags from Metamist when it runs and excludes contaminated SGs from
-    relatedness flags. Long-read FREEMIX comes from LongReadMultiQC in the same run, so this waits for it.
+    Runs after LongReadMultiQC: check_pedigree.py reads unresolved FREEMIX flags from Metamist when it runs and
+    excludes contaminated SGs from relatedness flags, and long-read FREEMIX comes from LongReadMultiQC in the same run.
+
+    Scoped to SGs matching the configured sequencing type & technology (workflow.sequencing_technology = 'long-read').
     """
 
+    def expected_outputs(self, dataset: targets.Dataset) -> dict[str, Path]:
+        """
+        Files are written under the sequencing type and technology the check is scoped to, then namespaced by the
+        AR GUID to avoid collisions between runs of the workflow.
 
-@stage.stage(required_stages=[LongReadSomalierPedigreeCheck], forced=True)
-class LongReadSomalierFlagsReport(GenerateSomalierFlagsReport.__wrapped__):  # type: ignore[name-defined,misc]
-    """GenerateSomalierFlagsReport, run after the long-read pedigree check."""
+        The final HTML report is written to both a path with and without the AR GUID, so that it is updated with each
+        run, whilst also preserving the previous run's report for reference.
+        """
+        ar_guid: str = config.config_retrieve(['workflow', 'ar-guid'])
+        seq_type, seq_tech = current_sequencing_level()
+
+        prefix = dataset.prefix() / 'somalier_checks' / 'pedigree' / seq_type / seq_tech / ar_guid
+        output_prefix = prefix / dataset.name
+
+        web_prefix = dataset.web_prefix() / 'somalier_checks' / 'pedigree' / seq_type / seq_tech / ar_guid
+        web_output_prefix = web_prefix / dataset.name
+
+        return {
+            'samples': to_path(f'{output_prefix}.samples.tsv'),
+            'pairs': to_path(f'{output_prefix}.pairs.tsv'),
+            'expected_ped': prefix / f'{dataset.name}.expected.ped',
+            'html': to_path(f'{web_output_prefix}.html'),
+            'base_html_url': pedigree_base_html_path(dataset, seq_type, seq_tech),
+            'checks': prefix / f'{dataset.name}-checks.done',
+            'json': to_path(f'{output_prefix}.checks.json'),
+        }
+
+    def queue_jobs(self, dataset: targets.Dataset, inputs: stage.StageInput) -> stage.StageOutput:
+        outputs = self.expected_outputs(dataset)
+
+        dataset_name = config.dataset_for_access_level(dataset.name)
+        # filter_sgs=True ensures that only SGs meeting the sequencing type & technology requirements are included
+        index = get_project_sgs_and_fingerprints(dataset_name, filter_sgs=True)
+        somalier_paths = {
+            sg_id: info.somalier_path for sg_id, info in index.by_sg.items() if info.somalier_path is not None
+        }
+
+        try:
+            somalier_self_relatedness_json_paths = [
+                path for path in inputs.as_dict(dataset, SomalierSelfCheck).values() if str(path).endswith('.json')
+            ]
+        except stage.StageInputNotFoundError:
+            somalier_self_relatedness_json_paths = []
+
+        # Build PED file content and write to GCS at orchestration time
+        ped_content = build_ped_content(dataset_name, index)
+        with outputs['expected_ped'].open('w') as f:
+            f.write(ped_content)
+
+        jobs = relate.pedigree_check_jobs(
+            somalier_paths=somalier_paths,
+            somalier_self_relatedness_json_paths=somalier_self_relatedness_json_paths,
+            outputs=outputs,
+            tmp_prefix=dataset.tmp_prefix() / 'somalier_checks' / 'pedigree',
+            dataset_name=dataset_name,
+            label=f'{dataset_name} Somalier',
+            job_attrs={},
+        )
+
+        return self.make_outputs(dataset, data=outputs, jobs=jobs)
+
+
+@stage.stage(
+    required_stages=[LongReadSomalierPedigreeCheck],
+    forced=True,
+)
+class LongReadSomalierFlagsReport(stage.DatasetStage):
+    """
+    Queries Metamist for all Somalier flags across the dataset's long-read sequencing groups and generates a summary
+    HTML report saved to both a static URL and a timestamped URL in the dataset's web bucket. The long-read
+    counterpart of GenerateSomalierFlagsReport, calling the same job.
+    """
+
+    def expected_outputs(self, dataset: targets.Dataset) -> dict[str, Path]:
+        seq_type, seq_tech = current_sequencing_level()
+        timestamp = datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
+        base_html = flags_report_base_html_path(dataset, seq_type, seq_tech)
+        return {
+            'timestamped': base_html.parent / timestamp / base_html.name,
+            'html': base_html,
+        }
+
+    def queue_jobs(self, dataset: targets.Dataset, inputs: stage.StageInput) -> stage.StageOutput:  # noqa: ARG002
+        outputs = self.expected_outputs(dataset)
+
+        dataset_name = config.dataset_for_access_level(dataset.name)
+        current_level = current_sequencing_level()
+
+        # Link the latest flags report and pedigree check of every (type, technology) in the dataset. This run's
+        # own pages are always linked, since they are only written once this batch runs.
+        flags_report_urls: dict[str, str] = {}
+        pedigree_urls: dict[str, str] = {}
+        for level in sorted(get_project_sequencing_levels(dataset_name)):
+            key = '/'.join(level)
+            flags_html = flags_report_base_html_path(dataset, *level)
+            pedigree_html = pedigree_base_html_path(dataset, *level)
+            if level == current_level or exists(flags_html):
+                flags_report_urls[key] = convert_to_web_url(dataset.name, flags_html)
+            if level == current_level or exists(pedigree_html):
+                pedigree_urls[key] = convert_to_web_url(dataset.name, pedigree_html)
+
+        jobs = somalier_flags_report.somalier_flags_report_job(
+            dataset=dataset.name,
+            outputs=outputs,
+            out_html_url=convert_to_web_url(dataset.name, outputs['html']),
+            flags_report_urls=flags_report_urls,
+            pedigree_urls=pedigree_urls,
+            job_attrs=self.get_job_attrs(dataset),
+        )
+        return self.make_outputs(dataset, data=outputs, jobs=jobs)
