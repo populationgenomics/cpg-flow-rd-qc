@@ -6,6 +6,7 @@ from rd_qc.jobs import generate_somalier, relate, somalier_flags_report
 from rd_qc.utils import (
     build_ped_content,
     convert_to_web_url,
+    current_sequencing_level,
     find_sgids_without_somalier,
     flags_report_base_html_path,
     get_project_sequencing_levels,
@@ -171,8 +172,7 @@ class SomalierPedigreeCheck(stage.DatasetStage):
         with each run, whilst also preserving the previous run's report for reference.
         """
         ar_guid: str = config.config_retrieve(['workflow', 'ar-guid'])
-        seq_type: str = config.config_retrieve(['workflow', 'sequencing_type'])
-        seq_tech: str = config.config_retrieve(['workflow', 'sequencing_technology'])
+        seq_type, seq_tech = current_sequencing_level()
 
         prefix = dataset.prefix() / 'somalier_checks' / 'pedigree' / seq_type / seq_tech / ar_guid
         output_prefix = prefix / dataset.name
@@ -237,8 +237,7 @@ class GenerateSomalierFlagsReport(stage.DatasetStage):
     """
 
     def expected_outputs(self, dataset: targets.Dataset) -> dict[str, Path]:
-        seq_type: str = config.config_retrieve(['workflow', 'sequencing_type'])
-        seq_tech: str = config.config_retrieve(['workflow', 'sequencing_technology'])
+        seq_type, seq_tech = current_sequencing_level()
         timestamp = datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
         base_html = flags_report_base_html_path(dataset, seq_type, seq_tech)
         return {
@@ -250,10 +249,7 @@ class GenerateSomalierFlagsReport(stage.DatasetStage):
         outputs = self.expected_outputs(dataset)
 
         dataset_name = config.dataset_for_access_level(dataset.name)
-        current_level = (
-            config.config_retrieve(['workflow', 'sequencing_type']),
-            config.config_retrieve(['workflow', 'sequencing_technology']),
-        )
+        current_level = current_sequencing_level()
 
         # Link the latest flags report and pedigree check of every (type, technology) in the dataset. This run's
         # own pages are always linked, since they are only written once this batch runs.

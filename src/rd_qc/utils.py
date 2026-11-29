@@ -466,6 +466,14 @@ def convert_to_web_url(dataset_name: str, html_path: Path | str) -> str:
     )
 
 
+def current_sequencing_level() -> tuple[str, str]:
+    """The (sequencing type, sequencing technology) this run is scoped to, from config."""
+    return (
+        config_retrieve(['workflow', 'sequencing_type']),
+        config_retrieve(['workflow', 'sequencing_technology']),
+    )
+
+
 def pedigree_base_html_path(dataset: targets.Dataset, seq_type: str, seq_tech: str) -> Path:
     """
     The static pedigree check page for one sequencing type and technology, overwritten by each run.
