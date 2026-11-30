@@ -13,30 +13,15 @@ from cpg_utils import Path, config, hail_batch
 
 SAMTOOLS_THREADS = 4
 
-# Evenly spaced windows across chr1-22: the autosomes are laid end to end, n windows are placed at equal steps along
-# that total, and each is clipped to its chromosome's end.
-WINDOWS_AWK = r"""awk -v n={n_windows} -v w={window_bp} 'BEGIN {{ OFS = "\t" }}
-$1 ~ /^chr([1-9]|1[0-9]|2[0-2])$/ {{ name[++c] = $1; len[c] = $2; total += $2 }}
-END {{
-    step = total / n; pos = step / 2; offset = 0
-    for (i = 1; i <= c; i++) {{
-        while (pos < offset + len[i]) {{
-            start = int(pos - offset); end = start + w
-            if (end > len[i]) end = len[i]
-            print name[i], start, end
-            pos += step
-        }}
-        offset += len[i]
-    }}
-}}' {fai} > windows.bed"""
-
 
 def samtools_stats_job(sg_id: str, cram: CramPath, outputs: dict[str, Path], job_attrs: dict) -> Job:
     """
-    samtools stats on ~1M reads from evenly spaced autosomal windows, read via the CRAM index rather than a full pass,
-    for error_rate and the read length distribution. samtools idxstats on the whole CRAM for reads_mapped_percent,
-    which check_lrs_qc reads directly: the windowed sample only ever sees mapped reads, so its own
-    reads_mapped_percent is always ~100%.
+    samtools stats on the reads overlapping a fixed, genome-wide set of sites, read via the CRAM index rather than a
+    full pass, for error_rate and the read length distribution. The sites are the VerifyBamID SVD resource's marker
+    BED (the same static file the contamination check uses), so every sample is sampled at the same positions.
+
+    samtools idxstats on the whole CRAM for reads_mapped_percent, which check_lrs_qc reads directly: the sample only
+    ever sees mapped reads, so its own reads_mapped_percent is always ~100%.
     """
     batch_instance = hail_batch.get_batch()
 
@@ -50,21 +35,14 @@ def samtools_stats_job(sg_id: str, cram: CramPath, outputs: dict[str, Path], job
     j.storage(f'{storage_gb}GiB')
 
     ref = hail_batch.fasta_res_group(batch_instance)
+    sites_bed = batch_instance.read_input(f'{config.config_retrieve(["references", "contam_svd_prefix"])}.bed')
     cram_localised = batch_instance.read_input_group(
         cram=str(cram.path),
         crai=str(cram.index_path or f'{cram.path}.crai'),
     ).cram
 
-    windows_cmd = WINDOWS_AWK.format(
-        n_windows=config.config_retrieve(['lrs_qc', 'samtools_stats', 'n_windows'], 500),
-        window_bp=config.config_retrieve(['lrs_qc', 'samtools_stats', 'window_bp'], 1_000_000),
-        fai=ref.fai,
-    )
-
     j.command(f"""\
-    {windows_cmd}
-
-    samtools view -u -M -L windows.bed --reference {ref.base} {cram_localised} \\
+    samtools view -u -M -L {sites_bed} --reference {ref.base} {cram_localised} \\
         | samtools stats -@ {SAMTOOLS_THREADS - 1} - > {j.stats}
 
     samtools idxstats {cram_localised} > {j.idxstats}
