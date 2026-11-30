@@ -9,7 +9,14 @@ long-read input_cohorts. Short-read CRAM QC happens upstream, in align-genotype,
 
 from datetime import datetime
 
-from rd_qc.jobs import lrs_multiqc, lrs_samtools_stats, lrs_verifybamid, relate, somalier_flags_report
+from rd_qc.jobs import (
+    lrs_multiqc,
+    lrs_register_cram_qc,
+    lrs_samtools_stats,
+    lrs_verifybamid,
+    relate,
+    somalier_flags_report,
+)
 from rd_qc.stages import GenerateMissingSomalierFingerprints, SomalierSelfCheck
 from rd_qc.utils import (
     build_ped_content,
@@ -26,13 +33,13 @@ from cpg_utils import Path, config, to_path
 from cpg_utils.existence_checks import exists
 
 
-@stage.stage(analysis_type='qc', analysis_keys=['stats'])
+@stage.stage()
 class LongReadQcSamtoolsStats(stage.SequencingGroupStage):
     """
     samtools stats on a representative sample of a long-read CRAM, for error_rate, plus whole-CRAM idxstats for
     reads_mapped_percent.
 
-    The registered `qc` analysis carries meta.stage, which LongReadMultiQC queries on.
+    Registered in Metamist by LongReadCramQcRegistration, as secondary files of the SG's `cram_qc` analysis.
     """
 
     def expected_outputs(self, sequencing_group: targets.SequencingGroup) -> dict[str, Path]:
@@ -53,15 +60,15 @@ class LongReadQcSamtoolsStats(stage.SequencingGroupStage):
             outputs=outputs,
             job_attrs=self.get_job_attrs(sequencing_group),
         )
-        return self.make_outputs(sequencing_group, data=outputs, jobs=[job], meta={'stage': self.name})
+        return self.make_outputs(sequencing_group, data=outputs, jobs=[job])
 
 
-@stage.stage(analysis_type='qc')
+@stage.stage()
 class LongReadQcVerifyBamId(stage.SequencingGroupStage):
     """
     VerifyBamID2 on a long-read CRAM, for FREEMIX.
 
-    The registered `qc` analysis carries meta.stage, which LongReadMultiQC queries on.
+    Registered in Metamist by LongReadCramQcRegistration, as a secondary file of the SG's `cram_qc` analysis.
     """
 
     def expected_outputs(self, sequencing_group: targets.SequencingGroup) -> Path:
@@ -84,13 +91,58 @@ class LongReadQcVerifyBamId(stage.SequencingGroupStage):
             output=output,
             job_attrs=self.get_job_attrs(sequencing_group),
         )
-        return self.make_outputs(sequencing_group, data=output, jobs=jobs, meta={'stage': self.name})
+        return self.make_outputs(sequencing_group, data=output, jobs=jobs)
+
+
+@stage.stage(required_stages=[LongReadQcSamtoolsStats, LongReadQcVerifyBamId])
+class LongReadCramQcRegistration(stage.CohortStage):
+    """
+    Registers each SG's long-read CRAM QC files in Metamist as one `cram_qc` analysis: the CRAM as the primary output,
+    and the samtools stats, idxstats and VerifyBamID files as secondary files.
+
+    Writes a sentinel, sentinels/<cohort>_<sequencing type>_<sequencing technology>.txt, so the registration runs once
+    per cohort and sequencing level.
+    """
+
+    def expected_outputs(self, cohort: targets.Cohort) -> Path:
+        seq_type, seq_tech = current_sequencing_level()
+        return cohort.dataset.prefix() / 'sentinels' / f'{cohort.id}_{seq_type}_{seq_tech}.txt'
+
+    def queue_jobs(self, cohort: targets.Cohort, inputs: stage.StageInput) -> stage.StageOutput:
+        output = self.expected_outputs(cohort)
+
+        records = []
+        for sg in cohort.get_sequencing_groups():
+            if sg.cram is None:
+                return self.make_outputs(cohort, error_msg=f'{sg.id}: no CRAM in Metamist')
+            stats = inputs.as_dict(sg, LongReadQcSamtoolsStats)
+            records.append(
+                {
+                    'project': config.dataset_for_access_level(sg.dataset.name),
+                    'sg_id': sg.id,
+                    'cram': str(sg.cram.path),
+                    'secondary': {
+                        'samtools_stats': str(stats['stats']),
+                        'samtools_idxstats': str(stats['idxstats']),
+                        'verifybamid': str(inputs.as_path(sg, LongReadQcVerifyBamId)),
+                    },
+                }
+            )
+
+        seq_type, seq_tech = current_sequencing_level()
+        job = lrs_register_cram_qc.register_cram_qc_job(
+            records=records,
+            meta={'sequencing_type': seq_type, 'sequencing_technology': seq_tech},
+            sentinel=output,
+            job_attrs=self.get_job_attrs(cohort),
+        )
+        return self.make_outputs(cohort, data=output, jobs=[job])
 
 
 @stage.stage(
     required_stages=[LongReadQcSamtoolsStats, LongReadQcVerifyBamId],
-    analysis_type='qc',
-    analysis_keys=['json', 'html'],
+    analysis_type='web',
+    analysis_keys=['html'],
 )
 class LongReadMultiQC(stage.DatasetStage):
     """

@@ -1,8 +1,9 @@
 """
 Batch jobs to run MultiQC over long-read CRAM QC, check thresholds, and record QC flags.
 
-Ported from cpg-flow-rdrnaseq's jobs/multiqc.py: inputs are the dataset's registered `qc` analyses rather than
-stage inputs, so SGs whose QC ran in an earlier workflow run are still included.
+Ported from cpg-flow-rdrnaseq's jobs/multiqc.py: inputs are the dataset's registered `cram_qc` analyses and the
+ingested mosdepth `qc` analyses, rather than stage inputs, so SGs whose QC ran in an earlier workflow run are still
+included.
 """
 
 from collections import defaultdict
@@ -21,8 +22,9 @@ QC_ANALYSES_QUERY = gql(
     """
     query QcAnalyses($dataset: String!) {
         project(name: $dataset) {
-            analyses(active: {eq: true}, type: {eq: "qc"}, status: {eq: COMPLETED}) {
-                output
+            analyses(active: {eq: true}, type: {in_: ["cram_qc", "qc"]}, status: {eq: COMPLETED}) {
+                type
+                outputs
                 meta
                 timestampCompleted
                 sequencingGroups {
@@ -34,58 +36,62 @@ QC_ANALYSES_QUERY = gql(
 """,
 )
 
-# The per-SG long-read QC stages. Each registers one `qc` analysis with meta.stage set to its name.
-LRS_QC_STAGES = {'LongReadQcSamtoolsStats', 'LongReadQcVerifyBamId'}
-
 # mosdepth is not run here: its outputs come with the long-read data and are ingested as `qc` analyses with
 # meta.tool set to this.
 MOSDEPTH_TOOL = 'mosdepth'
 
 # Files written next to a registered output, found by name: {registered suffix: [companion suffixes]}
 COMPANION_SUFFIXES = {
-    '.samtools-stats': ['.idxstats'],
     '.mosdepth.global.dist.txt': ['.mosdepth.summary.txt'],
     '.mosdepth.summary.txt': ['.mosdepth.global.dist.txt'],
 }
 
 
-def _qc_source(meta: dict) -> str | None:
-    """Which long-read QC source a `qc` analysis comes from, or None if it isn't one MultiQC reads."""
-    if meta.get('stage') in LRS_QC_STAGES:
-        return meta['stage']
-    if meta.get('tool') == MOSDEPTH_TOOL:
-        return MOSDEPTH_TOOL
+def _analysis_files(analysis: dict) -> tuple[str, list[str]] | None:
+    """
+    The (source, file paths) of an analysis MultiQC reads, or None for any other analysis.
+
+    A `cram_qc` analysis's QC files are its secondary files (see LongReadCramQcRegistration); its primary output is the
+    CRAM itself, which isn't one. `cram_qc` analyses without secondary files, such as LongReadMultiQC's own report
+    registrations, are skipped. An ingested mosdepth `qc` analysis's file is its primary output.
+    """
+    outputs = analysis.get('outputs') or {}
+    if analysis['type'] == 'cram_qc':
+        secondary = outputs.get('secondary_files') or {}
+        paths = [entry['path'] for entry in secondary.values() if entry.get('path')]
+        return ('cram_qc', paths) if paths else None
+    if analysis['type'] == 'qc' and (analysis.get('meta') or {}).get('tool') == MOSDEPTH_TOOL and outputs.get('path'):
+        return f'{MOSDEPTH_TOOL}:{basename(outputs["path"]).split(".", 1)[-1]}', [outputs['path']]
     return None
 
 
 def _get_registered_qc_paths(dataset_name: str) -> dict[str, list[str]]:
     """
-    Query Metamist for the dataset's registered long-read QC outputs: those of the long-read QC stages, and the
+    Query Metamist for the dataset's registered long-read QC files: each SG's `cram_qc` secondary files, and the
     ingested mosdepth outputs.
 
-    Returns {SG ID: [output paths]}, taking the latest analysis per SG per source per file type, so a source
-    registering several files (e.g. mosdepth's dist and summary) keeps all of them.
+    Returns {SG ID: [file paths]}, taking the latest analysis per SG per source, so a newer `cram_qc` analysis
+    replaces an older one, and mosdepth's dist and summary files are each kept.
     """
     result = query(QC_ANALYSES_QUERY, variables={'dataset': dataset_name})
 
-    latest: dict[tuple[str, str, str], tuple[str, str]] = {}
+    latest: dict[tuple[str, str], tuple[str, list[str]]] = {}
     for analysis in result.get('project', {}).get('analyses', []):
-        source = _qc_source(analysis.get('meta') or {})
-        if source is None:
+        found = _analysis_files(analysis)
+        if found is None:
             continue
         sg_ids = [sg['id'] for sg in analysis.get('sequencingGroups', [])]
         if len(sg_ids) != 1:
             continue
-        output = analysis['output']
-        file_type = basename(output).split('.', 1)[-1]
-        key = (sg_ids[0], source, file_type)
+        source, paths = found
+        key = (sg_ids[0], source)
         ts = analysis.get('timestampCompleted', '')
         if key not in latest or ts > latest[key][0]:
-            latest[key] = (ts, output)
+            latest[key] = (ts, paths)
 
     sg_paths: dict[str, list[str]] = defaultdict(list)
-    for (sg_id, _source, _file_type), (_ts, output) in latest.items():
-        sg_paths[sg_id].append(output)
+    for (sg_id, _source), (_ts, paths) in latest.items():
+        sg_paths[sg_id].extend(paths)
     return dict(sg_paths)
 
 

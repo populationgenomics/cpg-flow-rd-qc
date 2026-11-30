@@ -8,6 +8,7 @@ which scopes the pedigree check, the flags report and the input SGs to long-read
 from argparse import ArgumentParser
 
 from rd_qc.lrs_stages import (
+    LongReadCramQcRegistration,
     LongReadMultiQC,
     LongReadQcSamtoolsStats,
     LongReadQcVerifyBamId,
@@ -32,6 +33,7 @@ def cli_main() -> None:
         SomalierSelfCheck,
         LongReadQcSamtoolsStats,
         LongReadQcVerifyBamId,
+        LongReadCramQcRegistration,
         LongReadMultiQC,
         LongReadSomalierPedigreeCheck,
         LongReadSomalierFlagsReport,
