@@ -66,39 +66,38 @@ class LongReadQcSamtoolsStats(stage.SequencingGroupStage):
 @stage.stage()
 class LongReadQcVerifyBamId(stage.SequencingGroupStage):
     """
-    VerifyBamID2 on a long-read CRAM, for FREEMIX.
+    VerifyBamID2 on a long-read CRAM, for FREEMIX. Also keeps its marker-site pileup, whose per-site depths
+    check_lrs_qc uses for the site-based median coverage and % >=20x.
 
-    Registered in Metamist by LongReadCramQcRegistration, as a secondary file of the SG's `cram_qc` analysis.
+    Registered in Metamist by LongReadCramQcRegistration, as secondary files of the SG's `cram_qc` analysis.
     """
 
-    def expected_outputs(self, sequencing_group: targets.SequencingGroup) -> Path:
-        return (
-            sequencing_group.dataset.prefix()
-            / 'qc'
-            / 'long_read'
-            / 'verifybamid'
-            / f'{sequencing_group.id}.verify-bamid.selfSM'
-        )
+    def expected_outputs(self, sequencing_group: targets.SequencingGroup) -> dict[str, Path]:
+        prefix = sequencing_group.dataset.prefix() / 'qc' / 'long_read' / 'verifybamid' / sequencing_group.id
+        return {
+            'contamination': to_path(f'{prefix}.verify-bamid.selfSM'),
+            'marker_site_pileup': to_path(f'{prefix}.marker-sites.pileup'),
+        }
 
     def queue_jobs(self, sequencing_group: targets.SequencingGroup, inputs: stage.StageInput) -> stage.StageOutput:  # noqa: ARG002
-        output = self.expected_outputs(sequencing_group)
+        outputs = self.expected_outputs(sequencing_group)
         if sequencing_group.cram is None:
             return self.make_outputs(sequencing_group, error_msg=f'{sequencing_group.id}: no CRAM in Metamist')
 
         jobs = lrs_verifybamid.verifybamid_jobs(
             sg_id=sequencing_group.id,
             cram=sequencing_group.cram,
-            output=output,
+            outputs=outputs,
             job_attrs=self.get_job_attrs(sequencing_group),
         )
-        return self.make_outputs(sequencing_group, data=output, jobs=jobs)
+        return self.make_outputs(sequencing_group, data=outputs, jobs=jobs)
 
 
 @stage.stage(required_stages=[LongReadQcSamtoolsStats, LongReadQcVerifyBamId])
 class LongReadCramQcRegistration(stage.CohortStage):
     """
     Registers each SG's long-read CRAM QC files in Metamist as one `cram_qc` analysis: the CRAM as the primary output,
-    and the samtools stats, idxstats and VerifyBamID files as secondary files.
+    and the samtools stats, idxstats, VerifyBamID and marker-site pileup files as secondary files.
 
     Writes a sentinel, sentinels/<cohort>_<sequencing type>_<sequencing technology>.txt, so the registration runs once
     per cohort and sequencing level.
@@ -116,6 +115,7 @@ class LongReadCramQcRegistration(stage.CohortStage):
             if sg.cram is None:
                 return self.make_outputs(cohort, error_msg=f'{sg.id}: no CRAM in Metamist')
             stats = inputs.as_dict(sg, LongReadQcSamtoolsStats)
+            verifybamid = inputs.as_dict(sg, LongReadQcVerifyBamId)
             records.append(
                 {
                     'project': config.dataset_for_access_level(sg.dataset.name),
@@ -124,7 +124,8 @@ class LongReadCramQcRegistration(stage.CohortStage):
                     'secondary': {
                         'samtools_stats': str(stats['stats']),
                         'samtools_idxstats': str(stats['idxstats']),
-                        'verifybamid': str(inputs.as_path(sg, LongReadQcVerifyBamId)),
+                        'verifybamid': str(verifybamid['contamination']),
+                        'marker_site_pileup': str(verifybamid['marker_site_pileup']),
                     },
                 }
             )
@@ -168,10 +169,12 @@ class LongReadMultiQC(stage.DatasetStage):
         current_paths: dict[str, list[str]] = {}
         for sg in dataset.get_sequencing_groups():
             stats = inputs.as_dict(sg, LongReadQcSamtoolsStats)
+            verifybamid = inputs.as_dict(sg, LongReadQcVerifyBamId)
             current_paths[sg.id] = [
                 str(stats['stats']),
                 str(stats['idxstats']),
-                str(inputs.as_path(sg, LongReadQcVerifyBamId)),
+                str(verifybamid['contamination']),
+                str(verifybamid['marker_site_pileup']),
             ]
 
         jobs = lrs_multiqc.lrs_multiqc(

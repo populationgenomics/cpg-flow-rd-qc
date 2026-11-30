@@ -6,6 +6,7 @@ ingested mosdepth `qc` analyses, rather than stage inputs, so SGs whose QC ran i
 included.
 """
 
+import json
 from collections import defaultdict
 from datetime import datetime
 from os.path import basename
@@ -39,6 +40,9 @@ QC_ANALYSES_QUERY = gql(
 # mosdepth is not run here: its outputs come with the long-read data and are ingested as `qc` analyses with
 # meta.tool set to this.
 MOSDEPTH_TOOL = 'mosdepth'
+
+# VerifyBamID's marker-site pileup: read by the check job for site-based depth, not by MultiQC
+PILEUP_SUFFIX = '.marker-sites.pileup'
 
 # Files written next to a registered output, found by name: {registered suffix: [companion suffixes]}
 COMPANION_SUFFIXES = {
@@ -175,12 +179,32 @@ def lrs_multiqc(
                 fh.write('\t'.join([sgid, new_sgid]) + '\n')
     sg_id_mapping_file = batch_instance.read_input(sg_id_mapping_file_path)
 
+    # The files the check job reads itself rather than through MultiQC, written alongside the rename map. The check
+    # job opens these GCS paths directly, so they're passed as one manifest rather than localised one by one.
+    qc_files_path = tmp_prefix / f'{run_date}_qc-files.json'
+    qc_files = {
+        'marker_sites_bed': f'{config.config_retrieve(["references", "contam_svd_prefix"])}.bed',
+        'sgs': {
+            sg_id: {
+                'idxstats': next((p for p in paths if p.endswith('.idxstats')), None),
+                'marker_site_pileup': next((p for p in paths if p.endswith(PILEUP_SUFFIX)), None),
+            }
+            for sg_id, paths in sorted(sg_paths.items())
+        },
+    }
+    if not config.config_retrieve(['workflow', 'dry_run'], False):
+        with qc_files_path.open('w') as fh:
+            json.dump(qc_files, fh, indent=2)
+    qc_files_manifest = batch_instance.read_input(qc_files_path)
+
     # Copy each input to a clean name. Localised Batch inputs carry a random prefix (e.g. 'oCwHE.'), which MultiQC
-    # would take into the sample name, splitting one SG across rows.
+    # would take into the sample name, splitting one SG across rows. Marker-site pileups aren't MultiQC inputs: only
+    # the check job reads them.
     copy_inputs = '\n'.join(
         f'cp {batch_instance.read_input(p)} qc_inputs/{_multiqc_name(sg_id, p)}'
         for sg_id, paths in sorted(sg_paths.items())
         for p in sorted(set(paths))
+        if not p.endswith(PILEUP_SUFFIX)
     )
 
     endings = ', '.join(['.mosdepth', '.samtools-stats', '.verify-bamid.selfSM', '.idxstats'])
@@ -229,7 +253,7 @@ def lrs_multiqc(
         dataset_name=dataset.name,
         label=label,
         out_checks_path=outputs['checks'],
-        idxstats_paths={basename(p).split('.', 1)[0]: p for p in all_paths if p.endswith('.idxstats')},
+        qc_files_manifest=qc_files_manifest,
         job_attrs=job_attrs,
     )
     check_j.depends_on(mqc_j)
@@ -268,15 +292,16 @@ def _check_report_job(
     multiqc_html_url: str,
     label: str,
     out_checks_path: Path,
-    idxstats_paths: dict[str, str],
+    qc_files_manifest: Resource | ResourceFile,
     rich_id_map: dict[str, str] | None = None,
     job_attrs: dict | None = None,
 ) -> Job:
     """
     Check the MultiQC JSON against the platform thresholds, and send a Slack summary if configured.
 
-    `idxstats_paths` ({SG ID: path}) are read directly for reads_mapped_percent, so it lands on the same sample as
-    the other metrics rather than in a separate MultiQC row.
+    `qc_files_manifest` lists, per SG, the idxstats (for reads_mapped_percent) and the VerifyBamID marker-site pileup
+    (for the site-based median coverage and % >=20x), plus the marker BED for the site count. check_lrs_qc reads them
+    directly, so these metrics land on the same sample as the others rather than in separate MultiQC rows.
     """
     title = f'MultiQC [Long-read {label}]'
     check_j = b.new_job(f'{title} check', (job_attrs or {}) | {'tool': 'python'})
@@ -284,9 +309,6 @@ def _check_report_job(
     check_j.image(config.config_retrieve(['workflow', 'driver_image']))
 
     send_to_slack = config.config_retrieve(['lrs_qc', 'multiqc', 'send_to_slack'], True)
-    idxstats_args = ''.join(
-        f' \\\n    --idxstats {sg_id}={b.read_input(path)}' for sg_id, path in sorted(idxstats_paths.items())
-    )
 
     cmd = f"""\
     {_rich_sequencing_group_id_seds(rich_id_map, [multiqc_json_file]) if rich_id_map else ''}
@@ -297,7 +319,8 @@ def _check_report_job(
     --dataset {dataset_name} \\
     --title "{title}" \\
     --{'' if send_to_slack else 'no-'}send-to-slack \\
-    --output-json {check_j.output}{idxstats_args}
+    --qc-files {qc_files_manifest} \\
+    --output-json {check_j.output}
     """
 
     check_j.command(cmd)

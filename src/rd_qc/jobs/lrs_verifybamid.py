@@ -14,7 +14,7 @@ VERIFYBAMID_THREADS = 4
 BASE_STORAGE = 20
 
 
-def verifybamid_jobs(sg_id: str, cram: CramPath, output: Path, job_attrs: dict) -> list[Job]:
+def verifybamid_jobs(sg_id: str, cram: CramPath, outputs: dict[str, Path], job_attrs: dict) -> list[Job]:
     """
     Pile up the CRAM at the SVD resource's marker sites with samtools, then run VerifyBamID2 on that pileup.
 
@@ -24,6 +24,9 @@ def verifybamid_jobs(sg_id: str, cram: CramPath, output: Path, job_attrs: dict) 
 
     Two jobs because the verifybamid image has no samtools. Writes a *.selfSM file, which MultiQC's verifybamid
     module reads for FREEMIX.
+
+    The pileup is kept as an output: check_lrs_qc reads its per-site depths for the median and % >=20x across the
+    marker sites, which stand in for the genome-wide figures the ingested mosdepth summary doesn't provide.
     """
     batch_instance = hail_batch.get_batch()
     ref = hail_batch.fasta_res_group(batch_instance)
@@ -49,6 +52,7 @@ def verifybamid_jobs(sg_id: str, cram: CramPath, output: Path, job_attrs: dict) 
     pileup_j.command(f"""\
     samtools mpileup -B -q 20 -f {ref.base} --positions {marker_bed} -o {pileup_j.pileup} {cram_localised}
     """)
+    batch_instance.write_output(pileup_j.pileup, str(outputs['marker_site_pileup']))
 
     verify_j = batch_instance.new_bash_job(f'Long-read VerifyBamID {sg_id}', job_attrs | {'tool': 'VerifyBamID'})
     verify_j.image(config.config_retrieve(['images', 'verifybamid']))
@@ -70,8 +74,8 @@ def verifybamid_jobs(sg_id: str, cram: CramPath, output: Path, job_attrs: dict) 
         --Reference {verify_ref.base} \\
         1>/dev/null
 
-    cp OUTPUT.selfSM {verify_j.out_selfsm}
+    cp OUTPUT.selfSM {verify_j.contamination}
     """)
 
-    batch_instance.write_output(verify_j.out_selfsm, str(output))
+    batch_instance.write_output(verify_j.contamination, str(outputs['contamination']))
     return [pileup_j, verify_j]

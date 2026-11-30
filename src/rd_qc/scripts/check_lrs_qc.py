@@ -7,6 +7,9 @@ Ported from cpg-flow-rdrnaseq's scripts/check_multiqc.py, with three long-read d
   name in `cram_qc_flags` whichever technology it came from
 - reads_mapped_percent comes from the whole-CRAM `samtools idxstats` files, read here directly and added as their
   own section: samtools stats runs on a sample of mapped reads, so its own reads_mapped_percent is always ~100%
+- MEDIAN_COVERAGE_SITES and PCT_20X_SITES come from VerifyBamID's marker-site pileups, read here directly and added
+  as their own section: the ingested mosdepth output is only a per-contig mean, so there is no genome-wide median or
+  % >=20x. They are measured at the same ~100k common-SNP sites in every sample.
 """
 
 import json
@@ -14,6 +17,7 @@ from argparse import ArgumentParser, BooleanOptionalAction
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import datetime
+from statistics import median
 from typing import Any
 
 from loguru import logger
@@ -41,6 +45,7 @@ SG_PLATFORM_QUERY = gql(
 # mosdepth metric -> (short-read metric name, multiplier). MultiQC reports % >= 20x as a percentage; PCT_20X is a
 # fraction, as Picard reports it for short read.
 MOSDEPTH_METRIC_ALIASES: dict[str, tuple[str, float]] = {
+    'mean_coverage': ('MEAN_COVERAGE', 1.0),
     'median_coverage': ('MEDIAN_COVERAGE', 1.0),
     '20_x_pc': ('PCT_20X', 0.01),
 }
@@ -48,8 +53,18 @@ MOSDEPTH_METRIC_ALIASES: dict[str, tuple[str, float]] = {
 # Section holding reads_mapped_percent computed from whole-CRAM idxstats (see idxstats_section)
 IDXSTATS_SECTION = 'samtools_idxstats_whole_cram'
 
+# Section holding depth across VerifyBamID's marker sites, computed from its pileup (see marker_sites_section)
+MARKER_SITES_SECTION = 'verifybamid_marker_sites_depth'
+
+# Depth a marker site needs to count towards PCT_20X_SITES
+PCT_DEPTH_THRESHOLD = 20
+
 # Metrics that are only valid from one general stats section
-METRIC_SECTIONS: dict[str, str] = {'reads_mapped_percent': IDXSTATS_SECTION}
+METRIC_SECTIONS: dict[str, str] = {
+    'reads_mapped_percent': IDXSTATS_SECTION,
+    'MEDIAN_COVERAGE_SITES': MARKER_SITES_SECTION,
+    'PCT_20X_SITES': MARKER_SITES_SECTION,
+}
 
 
 def mapped_percent(idxstats_path: str) -> float:
@@ -68,6 +83,60 @@ def mapped_percent(idxstats_path: str) -> float:
 def idxstats_section(idxstats_by_sg: dict[str, str]) -> dict[str, dict[str, float]]:
     """{SG ID: {'reads_mapped_percent': value}} from each SG's whole-CRAM idxstats."""
     return {sg_id: {'reads_mapped_percent': mapped_percent(path)} for sg_id, path in idxstats_by_sg.items()}
+
+
+def count_sites(bed_path: str) -> int:
+    """Number of sites in a BED file, skipping header and comment lines."""
+    with to_path(bed_path).open() as f:
+        return sum(1 for line in f if line.strip() and not line.startswith(('#', 'track', 'browser')))
+
+
+def marker_site_depth(pileup_path: str, n_sites: int) -> dict[str, float]:
+    """
+    Median depth and fraction of sites at >= PCT_DEPTH_THRESHOLD, across VerifyBamID's marker sites.
+
+    Depth is column 4 of `samtools mpileup` output. mpileup leaves out sites with no reads, so those count as 0, using
+    the marker BED's site count. Depth is after the pileup's filters (MAPQ >= 20, base quality >= 13).
+    """
+    depths = []
+    with to_path(pileup_path).open() as f:
+        for line in f:
+            fields = line.split('\t')
+            if len(fields) >= 4:  # noqa: PLR2004
+                depths.append(int(fields[3]))
+    depths.extend([0] * max(n_sites - len(depths), 0))
+    if not depths:
+        return {'MEDIAN_COVERAGE_SITES': 0.0, 'PCT_20X_SITES': 0.0}
+    return {
+        'MEDIAN_COVERAGE_SITES': float(median(depths)),
+        'PCT_20X_SITES': sum(1 for depth in depths if depth >= PCT_DEPTH_THRESHOLD) / len(depths),
+    }
+
+
+def marker_sites_section(pileup_by_sg: dict[str, str], marker_sites_bed: str) -> dict[str, dict[str, float]]:
+    """{SG ID: {'MEDIAN_COVERAGE_SITES': ..., 'PCT_20X_SITES': ...}} from each SG's marker-site pileup."""
+    n_sites = count_sites(marker_sites_bed)
+    return {sg_id: marker_site_depth(path, n_sites) for sg_id, path in pileup_by_sg.items()}
+
+
+def qc_files_sections(qc_files_path: str) -> dict[str, dict[str, dict[str, float]]]:
+    """
+    The general stats sections computed from the files lrs_multiqc lists in its QC files manifest:
+    {'marker_sites_bed': path, 'sgs': {SG ID: {'idxstats': path, 'marker_site_pileup': path}}}.
+    """
+    with to_path(qc_files_path).open() as f:
+        qc_files = json.load(f)
+    files_by_sg: dict[str, dict] = qc_files['sgs']
+    idxstats_by_sg = {sg_id: files['idxstats'] for sg_id, files in files_by_sg.items() if files.get('idxstats')}
+    pileup_by_sg = {
+        sg_id: files['marker_site_pileup'] for sg_id, files in files_by_sg.items() if files.get('marker_site_pileup')
+    }
+    sections = {}
+    if idxstats_by_sg:
+        sections[IDXSTATS_SECTION] = idxstats_section(idxstats_by_sg)
+    if pileup_by_sg:
+        sections[MARKER_SITES_SECTION] = marker_sites_section(pileup_by_sg, qc_files['marker_sites_bed'])
+    return sections
 
 
 def get_sg_platforms(dataset: str) -> dict[str, str]:
@@ -167,14 +236,14 @@ def run(
     title: str | None,
     send_to_slack: bool,
     output_json_path: str | None,
-    idxstats_by_sg: dict[str, str] | None = None,
+    qc_files_path: str | None = None,
 ) -> dict[str, Any]:
     today = datetime.now()  # noqa: DTZ005
 
     with to_path(multiqc_json_path).open() as f:
         sections = general_stats_sections(json.load(f))
-    if idxstats_by_sg:
-        sections[IDXSTATS_SECTION] = idxstats_section(idxstats_by_sg)
+    if qc_files_path:
+        sections |= qc_files_sections(qc_files_path)
     logger.info(
         'report_general_stats_data: '
         + ', '.join(f'{name}={len(section)} samples' for name, section in sections.items())
@@ -243,10 +312,8 @@ if __name__ == '__main__':
     parser.add_argument('--send-to-slack', action=BooleanOptionalAction, default=True, help='Post the summary')
     parser.add_argument('--output-json', help='Path to write structured QC flags JSON output')
     parser.add_argument(
-        '--idxstats',
-        action='append',
-        default=[],
-        help="SG_ID=path of an SG's whole-CRAM samtools idxstats, for reads_mapped_percent. Repeatable",
+        '--qc-files',
+        help='JSON manifest of the per-SG idxstats and marker-site pileups (and the marker BED) to read directly',
     )
     args = parser.parse_args()
     run(
@@ -256,5 +323,5 @@ if __name__ == '__main__':
         title=args.title,
         send_to_slack=args.send_to_slack,
         output_json_path=args.output_json,
-        idxstats_by_sg=dict(value.split('=', 1) for value in args.idxstats),
+        qc_files_path=args.qc_files,
     )
