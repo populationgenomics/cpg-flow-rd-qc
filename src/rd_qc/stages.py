@@ -5,6 +5,7 @@ from datetime import datetime
 from rd_qc.jobs import generate_somalier, relate, somalier_flags_report
 from rd_qc.utils import (
     build_ped_content,
+    check_sequencing_level,
     convert_to_web_url,
     current_sequencing_level,
     find_sgids_without_somalier,
@@ -26,6 +27,10 @@ _MIN_SGS_FOR_IDENTITY_CHECK = 2
 @stage.stage()
 class GenerateMissingSomalierFingerprints(stage.DatasetStage):
     def expected_outputs(self, dataset: targets.Dataset) -> dict[str, Path]:
+        # The first stage of both workflows. Checked here rather than in queue_jobs because cpg-flow skips queue_jobs
+        # when the outputs already exist, but always calls expected_outputs.
+        check_sequencing_level(dataset)
+
         dataset_name = config.dataset_for_access_level(dataset.name)
         index = get_project_sgs_and_fingerprints(dataset_name)
         outputs: dict[str, Path] = {}

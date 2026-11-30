@@ -474,6 +474,26 @@ def current_sequencing_level() -> tuple[str, str]:
     )
 
 
+def check_sequencing_level(dataset: targets.Dataset) -> None:
+    """
+    Fail the run if any of the run's SGs in the dataset don't match the configured sequencing type and technology.
+
+    The pedigree check, flags report and their output paths are all scoped by the configured type and technology, so
+    running e.g. a long-read cohort with the short-read config would silently check and report on the wrong SGs.
+    """
+    expected = current_sequencing_level()
+    mismatched = [
+        f'{sg.id} ({sg.sequencing_type}, {sg.sequencing_technology})'
+        for sg in dataset.get_sequencing_groups()
+        if (sg.sequencing_type, sg.sequencing_technology) != expected
+    ]
+    if mismatched:
+        raise ValueError(
+            f'{dataset.name}: {len(mismatched)} SG(s) do not match the configured sequencing type and technology '
+            f'{expected}: {", ".join(mismatched)}'
+        )
+
+
 def pedigree_base_html_path(dataset: targets.Dataset, seq_type: str, seq_tech: str) -> Path:
     """
     The static pedigree check page for one sequencing type and technology, overwritten by each run.
