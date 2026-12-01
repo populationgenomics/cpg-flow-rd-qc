@@ -7,12 +7,13 @@ SGs of the same participants). These tests pin the dataset-wide behaviour: the s
 from the project-wide metamist index, and never consults `dataset.get_sequencing_groups()`.
 """
 
+from types import SimpleNamespace
 from typing import NoReturn
 
 import pytest
 
 from rd_qc.stages import GenerateMissingSomalierFingerprints
-from rd_qc.utils import SgSomalierInfo, SomalierIndex
+from rd_qc.utils import SgSomalierInfo, SomalierIndex, check_sequencing_level
 
 # The decorator wraps the class in a factory; __wrapped__ gets the class back so we can build an
 # instance without a live Workflow/config (Stage.__init__ needs both).
@@ -69,6 +70,9 @@ def stage_instance(monkeypatch):
         calls['job_kwargs'] = kwargs
         return []
 
+    # The sequencing-level check reads the cohort's SGs only to validate them, not to scope the stage, and needs a
+    # config. It has its own tests below.
+    monkeypatch.setattr('rd_qc.stages.check_sequencing_level', lambda _dataset: None)
     monkeypatch.setattr('rd_qc.stages.get_project_sgs_and_fingerprints', _fake_index)
     monkeypatch.setattr('rd_qc.stages.select_somalier_extract_targets', _fake_targets)
     monkeypatch.setattr('rd_qc.stages.generate_somalier.somalier_jobs', _fake_somalier_jobs)
@@ -117,3 +121,25 @@ def test_sgs_without_a_source_file_are_dropped(stage_instance):
     assert 'CPG04' in calls['requested_sgids']
     assert 'CPG04' not in outputs.data
     assert 'CPG04' not in calls['job_kwargs']['somalier_targets']
+
+
+def _dataset_with(*levels: tuple[str, str]) -> SimpleNamespace:
+    """A dataset stub whose run SGs have the given (sequencing type, sequencing technology) pairs."""
+    sgs = [
+        SimpleNamespace(id=f'CPG{i}', sequencing_type=seq_type, sequencing_technology=seq_tech)
+        for i, (seq_type, seq_tech) in enumerate(levels, start=1)
+    ]
+    return SimpleNamespace(name=_PROJECT, get_sequencing_groups=lambda: sgs)
+
+
+def test_check_sequencing_level_passes_when_every_sg_matches(monkeypatch):
+    monkeypatch.setattr('rd_qc.utils.current_sequencing_level', lambda: ('genome', 'long-read'))
+
+    check_sequencing_level(_dataset_with(('genome', 'long-read'), ('genome', 'long-read')))
+
+
+def test_check_sequencing_level_fails_the_run_on_a_mismatched_sg(monkeypatch):
+    monkeypatch.setattr('rd_qc.utils.current_sequencing_level', lambda: ('genome', 'long-read'))
+
+    with pytest.raises(ValueError, match=r'CPG2 \(genome, short-read\)'):
+        check_sequencing_level(_dataset_with(('genome', 'long-read'), ('genome', 'short-read')))
