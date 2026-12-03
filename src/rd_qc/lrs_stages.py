@@ -185,7 +185,9 @@ class LongReadMultiQC(stage.DatasetStage):
             job_attrs=self.get_job_attrs(dataset),
             current_paths=current_paths,
         )
-        return self.make_outputs(dataset, data=outputs, jobs=jobs)
+        # cpg-flow doesn't put the stage name in a registered analysis's meta; readers such as the linktree find the
+        # report by it
+        return self.make_outputs(dataset, data=outputs, jobs=jobs, meta={'stage': self.name})
 
 
 @stage.stage(required_stages=[GenerateMissingSomalierFingerprints, SomalierSelfCheck, LongReadMultiQC])
