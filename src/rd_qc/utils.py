@@ -5,10 +5,12 @@ suggested location for any utility methods or constants used across multiple sta
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
+from typing import Any
 
 from google.cloud import storage as gcs
 from loguru import logger
 
+from cpg_flow import targets
 from cpg_flow.metamist import get_metamist
 from cpg_utils import Path
 from cpg_utils.config import config_retrieve, try_get_ar_guid
@@ -196,6 +198,60 @@ class SomalierRelatednessFlag(SomalierFlag):
     # 'conflict' or 'refinement', from relatedness_verdict. Stored so the report can classify a
     # flag without the pedigree. Empty on older records; readers treat those as conflicts.
     verdict: str = ''
+
+
+@dataclass(frozen=True)
+class QcFlag:
+    """
+    A CRAM QC metric outside its threshold, stored in SG meta under `cram_qc_flags`.
+
+    Same shape as align-genotype's and rdrnaseq's QcFlag, so short- and long-read CRAM QC flags read alike.
+    """
+
+    flag: str
+    value: float
+    comparison: str
+    threshold: float
+    section: str
+    date: str
+    ar_guid: str
+    # 'fail' = do not analyse without a decision; 'warn' = a human should look.
+    severity: str = 'fail'
+    resolved: bool = False
+    resolution_date: str | None = None
+
+
+# Threshold direction -> (comparison sign recorded on the flag, predicate for "breaches this threshold")
+QC_DIRECTIONS: dict[str, tuple[str, Any]] = {
+    'under': ('<', lambda val, thresh: val < thresh),
+    'over': ('>', lambda val, thresh: val > thresh),
+}
+# Severity tiers, worst first, so a value breaching both is recorded once, as a fail.
+QC_SEVERITIES: tuple[str, ...] = ('fail', 'warn')
+
+
+def load_qc_thresholds(key: str) -> dict[str, dict[str, dict[str, float]]]:
+    """
+    Read [qc_thresholds.<key>.<severity>.<direction>] into {direction: {metric: {severity: threshold}}}.
+
+    For long-read CRAM QC the key is the SG's platform, e.g. 'pacbio'.
+    """
+    thresholds: dict[str, dict[str, dict[str, float]]] = {direction: {} for direction in QC_DIRECTIONS}
+    for severity in QC_SEVERITIES:
+        for direction in QC_DIRECTIONS:
+            configured = config_retrieve(['qc_thresholds', key, severity, direction], {})
+            for metric, threshold in configured.items():
+                thresholds[direction].setdefault(metric, {})[severity] = threshold
+    return thresholds
+
+
+def worst_qc_breach(val: float, tiers: dict[str, float], direction: str) -> tuple[str, float] | None:
+    """Return (severity, threshold) of the most severe tier `val` breaches, else None."""
+    _, breaches = QC_DIRECTIONS[direction]
+    for severity in QC_SEVERITIES:
+        if severity in tiers and breaches(val, tiers[severity]):
+            return severity, tiers[severity]
+    return None
 
 
 # peddy's Ped.relation() vocabulary. Pinned here because the pedigree check compares these exact
@@ -410,12 +466,59 @@ def convert_to_web_url(dataset_name: str, html_path: Path | str) -> str:
     )
 
 
+def current_sequencing_level() -> tuple[str, str]:
+    """The (sequencing type, sequencing technology) this run is scoped to, from config."""
+    return (
+        config_retrieve(['workflow', 'sequencing_type']),
+        config_retrieve(['workflow', 'sequencing_technology']),
+    )
+
+
+def check_sequencing_level(dataset: targets.Dataset) -> None:
+    """
+    Fail the run if any of the run's SGs in the dataset don't match the configured sequencing type and technology.
+
+    The pedigree check, flags report and their output paths are all scoped by the configured type and technology, so
+    running e.g. a long-read cohort with the short-read config would silently check and report on the wrong SGs.
+    """
+    expected = current_sequencing_level()
+    mismatched = [
+        f'{sg.id} ({sg.sequencing_type}, {sg.sequencing_technology})'
+        for sg in dataset.get_sequencing_groups()
+        if (sg.sequencing_type, sg.sequencing_technology) != expected
+    ]
+    if mismatched:
+        raise ValueError(
+            f'{dataset.name}: {len(mismatched)} SG(s) do not match the configured sequencing type and technology '
+            f'{expected}: {", ".join(mismatched)}'
+        )
+
+
+def pedigree_base_html_path(dataset: targets.Dataset, seq_type: str, seq_tech: str) -> Path:
+    """
+    The static pedigree check page for one sequencing type and technology, overwritten by each run.
+
+    Pedigree checks are scoped by type and technology, so each pair gets its own page.
+    """
+    return dataset.web_prefix() / 'somalier_checks' / 'pedigree' / seq_type / seq_tech / f'{dataset.name}.html'
+
+
+def flags_report_base_html_path(dataset: targets.Dataset, seq_type: str, seq_tech: str) -> Path:
+    """The static Somalier flags report for one sequencing type and technology, overwritten by each run."""
+    return dataset.web_prefix() / 'somalier_flags' / seq_type / seq_tech / 'somalier_flags_report.html'
+
+
 @cache
 def _query_project_sgs(project: str) -> list[dict]:
     """Cached metamist query — returns raw response data."""
     resolved = get_metamist().get_metamist_proj(project)
     response = query(SG_QUERY, variables={'project': resolved})
     return response['project']['sequencingGroups']
+
+
+def get_project_sequencing_levels(project: str) -> set[tuple[str, str]]:
+    """The distinct (sequencing type, sequencing technology) pairs among the project's SGs."""
+    return {(sg['type'], sg['technology']) for sg in _query_project_sgs(project)}
 
 
 def get_project_sgs_and_fingerprints(project: str, filter_sgs: bool = False) -> SomalierIndex:
@@ -439,8 +542,21 @@ def get_project_sgs_and_fingerprints(project: str, filter_sgs: bool = False) -> 
                 logger.debug(f'{sg["id"]}: skipping SG with sequencing technology {seq_tech}')
                 continue
         sg_id = sg['id']
-        participant_id = sg['sample']['participant']['id']
-        participant_external_id = sg['sample']['participant']['externalId']
+        participant = (sg.get('sample') or {}).get('participant')
+        if participant is None:
+            # Without a participant an SG can't be identity- or pedigree-checked. Test projects hold such samples,
+            # so they're skipped there; in any other project it's a data problem and stops the run.
+            if config_retrieve(['workflow', 'access_level'], default=None) != 'test':
+                raise ValueError(
+                    f'{sg_id}: sample has no participant in Metamist. Skipping SGs without a participant is only '
+                    'allowed in test.'
+                )
+            logger.warning(
+                f'{sg_id}: sample has no participant in Metamist, skipping (only allowed in test, access_level=test)'
+            )
+            continue
+        participant_id = participant['id']
+        participant_external_id = participant['externalId']
         analyses = sg['analyses']
         somalier_path = analyses[0]['outputs'].get('path') if analyses else None
         entries.append(SgSomalierInfo(sg_id, participant_id, participant_external_id, somalier_path))
