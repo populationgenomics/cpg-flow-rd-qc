@@ -28,6 +28,7 @@ from rd_qc.utils import (
     SomalierFlag,
     SomalierRelatednessFlag,
     SomalierSexInferenceFlag,
+    current_sequencing_level,
     expected_relationship_label,
     get_project_consanguineous_sg_ids,
     get_project_contaminated_sg_ids,
@@ -404,13 +405,15 @@ def run(
     with to_path(output_pairs).open('w') as f:
         f.write(to_path(somalier_pairs).read_text())
 
-    # Now create the web analysis for the whole dataset
+    # Now create the web analysis for the whole dataset. The sequencing level lets readers such as the linktree tell
+    # short- and long-read checks apart.
+    seq_type, seq_tech = current_sequencing_level()
     create_new(
         project=dataset,
         output=output_html,
         analysis_type='web',
         sgs=sg_ids,
-        meta={'stage': 'SomalierPedigreeCheck'},
+        meta={'stage': 'SomalierPedigreeCheck', 'sequencing_type': seq_type, 'sequencing_technology': seq_tech},
         secondary={
             'base_html': base_output_html,
             'samples': output_samples,
